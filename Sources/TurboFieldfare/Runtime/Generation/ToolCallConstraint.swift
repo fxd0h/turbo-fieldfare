@@ -116,11 +116,15 @@ struct ToolCallNameTrie {
 /// before the first call is unconstrained and reaches the caller through the
 /// detokenizer exactly as it does without the filter.
 public final class ToolCallTokenFilter: TokenGrammarFilter {
-    private enum Phase {
+    /// The argument automaton is a stored property rather than a payload of
+    /// `.arguments`: keeping it out of the enum means the phase is a two-word
+    /// POD value that a per-byte transition can update in place instead of
+    /// re-wrapping.
+    private enum Phase: Equatable {
         case free                            // prose; the filter is transparent
         case prefix(matched: Int)            // matching "call:" byte by byte
         case name(node: Int)                 // walking the trie
-        case arguments(JSONByteAutomaton)    // dialect .gemmaToolArguments
+        case arguments                       // dialect .gemmaToolArguments
         case afterCall                       // a call closed; the turn continues
     }
 
@@ -131,7 +135,9 @@ public final class ToolCallTokenFilter: TokenGrammarFilter {
     private let trie: ToolCallNameTrie
     /// Markers that can never appear between `<|tool_call>` and `<tool_call|>`.
     private let blockedInsideCall: Set<Int32>
+    private let masks: GrammarMaskProvider
     private var phase: Phase = .free
+    private var automaton = JSONByteAutomaton(dialect: .gemmaToolArguments)
     /// How far the last rejected token got before the grammar refused it. A
     /// token that reaches the argument object and dies there is not a signal
     /// about the tool name, even though the committed phase is still `.name`.
@@ -145,12 +151,14 @@ public final class ToolCallTokenFilter: TokenGrammarFilter {
         let underlying = tokenizer.tokenizer
         self.init(pieceLookup: { underlying.convertIdToToken(Int($0)) },
                   markers: ToolCallMarkerIDs(tokenizer: tokenizer),
-                  allowedNames: allowedNames)
+                  allowedNames: allowedNames,
+                  vocabularyOwner: GrammarVocabulary.owner(of: tokenizer))
     }
 
     public init(pieceLookup: @escaping TokenByteTable.PieceLookup,
                 markers: ToolCallMarkerIDs,
-                allowedNames: Set<String>) {
+                allowedNames: Set<String>,
+                vocabularyOwner: AnyObject? = nil) {
         self.markers = markers
         self.trie = ToolCallNameTrie(allowedNames)
         let blocked: Set<Int32> = [markers.toolCallStart, markers.toolCallEnd,
@@ -159,9 +167,15 @@ public final class ToolCallTokenFilter: TokenGrammarFilter {
                                    markers.endOfTurn, markers.eos,
                                    markers.bos, markers.pad]
         self.blockedInsideCall = blocked
+        let tableBlocked = blocked.subtracting([markers.escape])
         self.table = TokenByteTable(pieceLookup: pieceLookup,
-                                    blockedIDs: blocked.subtracting([markers.escape]),
+                                    blockedIDs: tableBlocked,
                                     allowedMarkerIDs: [markers.escape])
+        self.masks = GrammarMaskProvider(pieceLookup: pieceLookup,
+                                         owner: vocabularyOwner,
+                                         dialect: .gemmaToolArguments,
+                                         blockedIDs: tableBlocked,
+                                         allowedMarkerIDs: [markers.escape])
     }
 
     /// Times the grammar vetoed the sampled token, forcing the
@@ -233,35 +247,135 @@ public final class ToolCallTokenFilter: TokenGrammarFilter {
 
         case .prefix, .name, .arguments:
             if id == markers.toolCallEnd {
-                guard case .arguments(let automaton) = phase, automaton.isComplete else {
-                    return false
-                }
+                guard phase == .arguments, automaton.isComplete else { return false }
                 emittedCalls += 1
                 closedCallBody = body
                 body.removeAll(keepingCapacity: true)
                 phase = .afterCall
                 return true
             }
-            guard !blockedInsideCall.contains(id),
-                  let bytes = table.bytes(for: id), !bytes.isEmpty,
-                  body.count + bytes.count <= GemmaToolCallParser.maximumBytes else {
-                return false
-            }
-            var candidate = phase
-            for byte in bytes {
-                guard Self.consume(byte, into: &candidate, trie: trie) else {
-                    lastRejectionPhase = candidate
+            guard !blockedInsideCall.contains(id) else { return false }
+            var candidatePhase = phase
+            var candidateAutomaton = automaton
+            let accepted = table.withBytes(of: id) { bytes -> Bool in
+                guard !bytes.isEmpty,
+                      body.count + bytes.count <= GemmaToolCallParser.maximumBytes else {
                     return false
                 }
+                for byte in bytes {
+                    guard Self.consume(byte, into: &candidatePhase,
+                                       automaton: &candidateAutomaton, trie: trie) else {
+                        lastRejectionPhase = candidatePhase
+                        return false
+                    }
+                }
+                body.append(contentsOf: bytes)
+                return true
             }
-            phase = candidate
-            body.append(contentsOf: bytes)
+            guard accepted else { return false }
+            phase = candidatePhase
+            automaton = candidateAutomaton
             return true
         }
     }
 
+    /// What the grammar admits from here, for the probability-ordered fallback.
+    ///
+    /// `.prefix` and `.name` deliberately return nil. `noteVeto` classifies a
+    /// rejection through `lastRejectionPhase`, which only gets refined when the
+    /// byte simulation actually runs; masking those two phases would leave it
+    /// stale and change `toolNameVetoes`, a reported number. In every other
+    /// phase the simulation either does not run today (`.free`, `.afterCall`)
+    /// or cannot reclassify anything as a name (`.arguments`), so the mask is
+    /// observationally identical.
+    public func admissibleMask(vocab: Int) -> GrammarAdmissible? {
+        guard vocab > 0 else { return nil }
+        let wordCount = (vocab + 63) / 64
+        switch phase {
+        case .prefix, .name:
+            return nil
+
+        case .free:
+            var words = [UInt64](repeating: .max, count: wordCount)
+            let tail = vocab & 63
+            if tail != 0 { words[wordCount - 1] = (UInt64(1) << UInt64(tail)) - 1 }
+            Self.clear(&words, markers.toolCallEnd, vocab)
+            Self.clear(&words, markers.toolResponseEnd, vocab)
+            if trie.isEmpty { Self.clear(&words, markers.toolCallStart, vocab) }
+            if emittedCalls == 0 { Self.clear(&words, markers.toolResponse, vocab) }
+            return GrammarAdmissible(words: words, residue: [], extra: [],
+                                     verify: { [self] in speculativelyAdmits($0) })
+
+        case .afterCall:
+            var words = [UInt64](repeating: 0, count: wordCount)
+            Self.set(&words, markers.toolCallStart, vocab)
+            Self.set(&words, markers.toolResponse, vocab)
+            return GrammarAdmissible(words: words, residue: [], extra: [],
+                                     verify: { [self] in speculativelyAdmits($0) })
+
+        case .arguments:
+            // The region cap depends on the candidate's length, not on the
+            // state, so a mask can only speak while the longest token in the
+            // vocabulary still fits.
+            let cache = masks.cache(vocab: vocab)
+            guard GemmaToolCallParser.maximumBytes - body.count
+                    >= cache.vocabulary.maxTokenByteLength else { return nil }
+            guard let words = masks.acceptWords(for: automaton, vocab: vocab) else { return nil }
+            var extra: [Int32] = []
+            if automaton.isComplete, markers.toolCallEnd >= 0,
+               Int(markers.toolCallEnd) < vocab {
+                extra.append(markers.toolCallEnd)
+            }
+            return GrammarAdmissible(words: words.accept, residue: words.residue, extra: extra,
+                                     verify: { [self] in speculativelyAdmits($0) })
+        }
+    }
+
+    /// `tryAccept` without any commit and without touching `lastRejectionPhase`
+    /// — the exact predicate a mask claims to encode.
+    private func speculativelyAdmits(_ id: Int32) -> Bool {
+        switch phase {
+        case .free:
+            if id == markers.toolCallStart { return !trie.isEmpty }
+            if id == markers.toolCallEnd || id == markers.toolResponseEnd { return false }
+            if id == markers.toolResponse { return emittedCalls > 0 }
+            return true
+        case .afterCall:
+            return id == markers.toolCallStart || id == markers.toolResponse
+        case .prefix, .name, .arguments:
+            if id == markers.toolCallEnd { return phase == .arguments && automaton.isComplete }
+            guard !blockedInsideCall.contains(id) else { return false }
+            var candidatePhase = phase
+            var candidateAutomaton = automaton
+            return table.withBytes(of: id) { bytes -> Bool in
+                guard !bytes.isEmpty,
+                      body.count + bytes.count <= GemmaToolCallParser.maximumBytes else {
+                    return false
+                }
+                for byte in bytes {
+                    guard Self.consume(byte, into: &candidatePhase,
+                                       automaton: &candidateAutomaton, trie: trie) else {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+    }
+
+    private static func clear(_ words: inout [UInt64], _ id: Int32, _ vocab: Int) {
+        guard id >= 0, Int(id) < vocab else { return }
+        words[Int(id) >> 6] &= ~(UInt64(1) << UInt64(Int(id) & 63))
+    }
+
+    private static func set(_ words: inout [UInt64], _ id: Int32, _ vocab: Int) {
+        guard id >= 0, Int(id) < vocab else { return }
+        words[Int(id) >> 6] |= UInt64(1) << UInt64(Int(id) & 63)
+    }
+
     private static func consume(_ byte: UInt8,
                                 into phase: inout Phase,
+                                automaton: inout JSONByteAutomaton,
                                 trie: ToolCallNameTrie) -> Bool {
         switch phase {
         case .prefix(let matched):
@@ -279,14 +393,14 @@ public final class ToolCallTokenFilter: TokenGrammarFilter {
             // The template renders no whitespace around the name, so `{` on a
             // terminal node is the only way out of the trie.
             guard byte == UInt8(ascii: "{"), trie.isTerminal(node) else { return false }
-            var automaton = JSONByteAutomaton(dialect: .gemmaToolArguments)
-            guard automaton.consume(byte) else { return false }
-            phase = .arguments(automaton)
+            var fresh = JSONByteAutomaton(dialect: .gemmaToolArguments)
+            guard fresh.consume(byte) else { return false }
+            automaton = fresh
+            phase = .arguments
             return true
 
-        case .arguments(var automaton):
+        case .arguments:
             guard automaton.consume(byte) else { return false }
-            phase = .arguments(automaton)
             return true
 
         case .free, .afterCall:

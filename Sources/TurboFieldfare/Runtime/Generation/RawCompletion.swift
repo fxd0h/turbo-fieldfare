@@ -347,27 +347,69 @@ private func sampleOnce(scratch: RawCompletionScratch, context: MetalContext,
 /// set covers the common case; the full vocabulary is scanned only if every
 /// high-probability candidate is grammar-invalid. nil when the sweep comes back
 /// empty: the grammar has painted itself into a corner.
+///
+/// The selected id is byte for byte what the previous two-stage scan chose; only
+/// the arithmetic changed. Stage one used to rescan its 256-element candidate
+/// array twice per insertion (an O(257) minimum, an O(256) floor) — that is a
+/// binary heap now, and the eviction rule it replaces (lowest probability,
+/// earliest insertion, i.e. lowest id) is reproduced exactly. Stage two used to
+/// sort a 262 144-element array of tuples; with an acceptance mask it is a walk
+/// over set bits instead, and "first accepted in descending-probability order"
+/// is the same token as "highest probability, lowest id among the admissible".
 private func grammarFallbackToken(scratch: RawCompletionScratch,
                                   filter: any TokenGrammarFilter) -> Int32? {
     let vocab = scratch.sampler.vocab
     let probs = scratch.probs.contents().bindMemory(to: Float16.self, capacity: vocab)
+    return grammarFallbackToken(probs: probs, vocab: vocab, filter: filter)
+}
 
-    var top: [(id: Int32, p: Float16)] = []
-    top.reserveCapacity(257)
+/// The selection itself, split out so it can be driven from a plain buffer:
+/// there is no Metal in it, and the differential test that pins it to the
+/// previous two-stage scan needs none either.
+func grammarFallbackToken(probs: UnsafeMutablePointer<Float16>, vocab: Int,
+                          filter: any TokenGrammarFilter) -> Int32? {
+    var heap = GrammarCandidateHeap(capacity: 256)
     var floor: Float16 = 0
-    for id in 0..<vocab {
-        let p = probs[id]
-        guard p > floor else { continue }
-        top.append((Int32(id), p))
-        if top.count > 256 {
-            let minIndex = top.indices.min { top[$0].p < top[$1].p }!
-            top.remove(at: minIndex)
-            floor = top.min { $0.p < $1.p }!.p
+    var index = 0
+    while index + 8 <= vocab {
+        // Whole blocks that cannot beat the running floor are skipped without
+        // entering the scalar path; the floor only ever moves inside it.
+        let block = UnsafeRawPointer(probs + index).loadUnaligned(as: SIMD8<Float16>.self)
+        if any(block .> SIMD8<Float16>(repeating: floor)) {
+            for lane in 0..<8 {
+                let p = probs[index + lane]
+                guard p > floor else { continue }
+                heap.insert(p: p, id: Int32(index + lane))
+                if heap.count > 256 {
+                    heap.removeMinimum()
+                    floor = heap.minimum
+                }
+            }
         }
+        index += 8
     }
-    top.sort { $0.p > $1.p }
+    while index < vocab {
+        let p = probs[index]
+        if p > floor {
+            heap.insert(p: p, id: Int32(index))
+            if heap.count > 256 {
+                heap.removeMinimum()
+                floor = heap.minimum
+            }
+        }
+        index += 1
+    }
+
+    var top = heap.contents
+    top.sort { $0.p == $1.p ? $0.id < $1.id : $0.p > $1.p }
     for candidate in top where filter.tryAccept(candidate.id) {
         return candidate.id
+    }
+
+    if let admissible = filter.admissibleMask(vocab: vocab),
+       let best = bestAdmissible(admissible, probs: probs, vocab: vocab),
+       filter.tryAccept(best) {
+        return best
     }
 
     let remaining = (0..<vocab)
@@ -377,4 +419,89 @@ private func grammarFallbackToken(scratch: RawCompletionScratch,
         return candidate.id
     }
     return nil
+}
+
+/// Highest probability among the admissible ids, ties to the lowest id — which
+/// is what a stable descending sort followed by "first accepted" returns. Each
+/// of the three sets is already in ascending id order, so keeping only strictly
+/// better probabilities inside a set gives the tie rule for free.
+private func bestAdmissible(_ admissible: GrammarAdmissible,
+                            probs: UnsafeMutablePointer<Float16>,
+                            vocab: Int) -> Int32? {
+    var best: Int32 = -1
+    var bestP: Float16 = 0
+
+    @inline(__always)
+    func offer(_ id: Int32, _ p: Float16) {
+        if best < 0 || p > bestP || (p == bestP && id < best) {
+            best = id
+            bestP = p
+        }
+    }
+
+    admissible.words.withUnsafeBufferPointer { words in
+        for wordIndex in 0..<words.count {
+            var word = words[wordIndex]
+            while word != 0 {
+                let id = wordIndex * 64 + word.trailingZeroBitCount
+                word &= word &- 1
+                guard id < vocab else { break }
+                offer(Int32(id), probs[id])
+            }
+        }
+    }
+    for id in admissible.extra where id >= 0 && Int(id) < vocab {
+        offer(id, probs[Int(id)])
+    }
+    for id in admissible.residue where id >= 0 && Int(id) < vocab {
+        if admissible.verify(id) { offer(id, probs[Int(id)]) }
+    }
+    return best < 0 ? nil : best
+}
+
+/// Bounded min-heap over `(probability, id)`, ordered lexicographically so that
+/// the element it evicts is the lowest probability and, among equals, the lowest
+/// id — the element `top.indices.min { $0.p < $1.p }` used to pick out of an
+/// insertion-ordered (therefore id-ordered) array.
+private struct GrammarCandidateHeap {
+    private var slots: [(p: Float16, id: Int32)] = []
+
+    init(capacity: Int) { slots.reserveCapacity(capacity + 2) }
+
+    var count: Int { slots.count }
+    var minimum: Float16 { slots[0].p }
+    var contents: [(p: Float16, id: Int32)] { slots }
+
+    @inline(__always)
+    private static func precedes(_ lhs: (p: Float16, id: Int32),
+                                 _ rhs: (p: Float16, id: Int32)) -> Bool {
+        lhs.p == rhs.p ? lhs.id < rhs.id : lhs.p < rhs.p
+    }
+
+    mutating func insert(p: Float16, id: Int32) {
+        slots.append((p, id))
+        var child = slots.count - 1
+        while child > 0 {
+            let parent = (child - 1) / 2
+            guard Self.precedes(slots[child], slots[parent]) else { break }
+            slots.swapAt(child, parent)
+            child = parent
+        }
+    }
+
+    mutating func removeMinimum() {
+        slots.swapAt(0, slots.count - 1)
+        slots.removeLast()
+        var parent = 0
+        while true {
+            let left = 2 * parent + 1
+            guard left < slots.count else { break }
+            var smallest = left
+            let right = left + 1
+            if right < slots.count, Self.precedes(slots[right], slots[left]) { smallest = right }
+            guard Self.precedes(slots[smallest], slots[parent]) else { break }
+            slots.swapAt(smallest, parent)
+            parent = smallest
+        }
+    }
 }

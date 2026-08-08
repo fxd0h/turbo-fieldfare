@@ -21,7 +21,11 @@ import Foundation
 /// continuation ranges per the WHATWG table, rejecting overlongs, surrogates
 /// and > U+10FFFF), so a document it completes is always decodable text — a
 /// grammar-driven fallback can never splice invalid bytes into a string.
-public struct JSONByteAutomaton: Sendable, Equatable {
+///
+/// The state is plain old data (see `JSONAutomatonState.swift`): copying it is
+/// a register move, so the copy-on-try the token filters perform costs nothing,
+/// and a mask builder can keep one snapshot per token byte on the stack.
+public struct JSONByteAutomaton: Sendable, Equatable, Hashable {
     /// Containers deeper than this are rejected; matches llama.cpp's default
     /// guard against runaway nesting. It also bounds the unbounded recursion in
     /// `GemmaToolCallParser`'s `object()`/`value()`.
@@ -33,9 +37,9 @@ public struct JSONByteAutomaton: Sendable, Equatable {
     /// `GemmaToolCallParser` reads: an object root with BARE keys at every
     /// depth, strings delimited by the `<|"|>` escape token instead of quotes,
     /// and bounded numbers with no exponent.
-    public enum Dialect: Sendable, Equatable {
-        case strict
-        case gemmaToolArguments
+    public enum Dialect: UInt8, Sendable, Equatable, Hashable, CaseIterable {
+        case strict = 0
+        case gemmaToolArguments = 1
     }
 
     /// The tokenizer's escape token, used verbatim as the dialect's string
@@ -43,88 +47,30 @@ public struct JSONByteAutomaton: Sendable, Equatable {
     /// identically zero: on a mismatch the matcher resets to zero and
     /// re-dispatches the current byte, which is byte for byte the leftmost scan
     /// `GemmaToolCallParser.gemmaString()` performs.
-    private static let gemmaDelimiter = Array(#"<|"|>"#.utf8)
+    @usableFromInline
+    static let gemmaDelimiterCount = 5
+
+    @inline(__always)
+    @usableFromInline
+    static func gemmaDelimiterByte(_ index: Int) -> UInt8 {
+        switch index {                       // `<|"|>`
+        case 0: return UInt8(ascii: "<")
+        case 1: return UInt8(ascii: "|")
+        case 2: return UInt8(ascii: "\"")
+        case 3: return UInt8(ascii: "|")
+        default: return UInt8(ascii: ">")
+        }
+    }
 
     /// Digits accepted on each side of the decimal point in the Gemma dialect.
     /// `Decimal(string:)` returns nil past an implementation-defined magnitude
     /// and the parser turns that nil into `.malformed`, so bounding the literal
     /// removes Foundation's boundary from the subset argument.
-    private static let maximumNumberDigits = 15
+    @usableFromInline
+    static let maximumNumberDigits: UInt8 = 15
 
-    private enum NumberPhase: Equatable {
-        case afterMinus
-        case leadingZero
-        case intDigits(Int)
-        case afterDot
-        case fracDigits(Int)
-        case afterExpMark
-        case afterExpSign
-        case expDigits
-
-        /// Phases at which the number is a valid JSON number if it ends here.
-        var isTerminal: Bool {
-            switch self {
-            case .leadingZero, .intDigits, .fracDigits, .expDigits: return true
-            case .afterMinus, .afterDot, .afterExpMark, .afterExpSign: return false
-            }
-        }
-    }
-
-    private enum Container: Equatable { case object, array }
-
-    /// Mid-UTF-8-sequence state inside a string: how many continuation bytes
-    /// are still owed, the constrained range for the first of them (E0, ED, F0
-    /// and F4 leads restrict it; nil means the generic 0x80...0xBF), and the
-    /// scalar accumulated so far — the Gemma dialect needs the finished scalar
-    /// to decide whether it grapheme-merges with a following delimiter byte.
-    private struct UTF8Pending: Equatable {
-        var remaining: Int
-        var first: ClosedRange<UInt8>?
-        var value: UInt32
-    }
-
-    /// Which production a string belongs to. One implementation of the escape
-    /// and surrogate rules serves all three, so the hardened `\uXXXX` handling
-    /// cannot drift between dialects.
-    private enum StringKind: Equatable { case objectKey, value, gemmaValue }
-
-    /// `GemmaToolCallParser` lexes an `[Character]`, so a raw scalar that
-    /// grapheme-joins with an adjacent ASCII character hides that character from
-    /// it. Both directions have to be blocked inside a `<|"|>` string.
-    private enum GraphemeGuard: Equatable {
-        case none
-        /// The previous scalar is Grapheme_Cluster_Break=Prepend: it would
-        /// swallow a following `<` (the closing delimiter) or `\` (an escape).
-        case forward
-        /// The previous character is structurally significant to the parser —
-        /// the opening delimiter's `>`, or the last character of an escape — so
-        /// a combining scalar here would fuse with it and hide it.
-        case backward
-    }
-
-    private enum Mode: Equatable {
-        case expectValue
-        case expectValueOrClose   // right after '['
-        case expectKeyOrClose     // right after '{'
-        case expectKey            // after ',' inside an object
-        case expectColon
-        case inString(kind: StringKind, utf8: UTF8Pending?)
-        case stringEscape(kind: StringKind)
-        case stringUnicode(kind: StringKind, remaining: Int, value: UInt16, expectLow: Bool)
-        // A completed high surrogate owes exactly `\` + `u` + a low escape.
-        case stringHighSurrogate(kind: StringKind, sawBackslash: Bool)
-        case inBareKey                                  // Gemma dialect only
-        case gemmaOpen(matched: Int)                    // 1...4 delimiter bytes
-        // `delimiter > 0` implies `utf8 == nil`: a partial delimiter is ASCII.
-        case inGemmaString(delimiter: Int, utf8: UTF8Pending?, guard: GraphemeGuard)
-        case inNumber(NumberPhase)
-        case inLiteral([UInt8])   // remaining bytes of true/false/null
-        case afterValue
-        case complete
-    }
-
-    private var stack: [Container] = []
-    private var mode: Mode = .expectValue
+    @usableFromInline var stack = ExactContainerStack()
+    @usableFromInline var mode: JSONMode = .expectValue
 
     public let dialect: Dialect
 
@@ -139,29 +85,45 @@ public struct JSONByteAutomaton: Sendable, Equatable {
     /// root-level bare number sitting on a terminal phase.
     public var canStop: Bool {
         if mode == .complete { return true }
-        if case .inNumber(let phase) = mode, stack.isEmpty { return phase.isTerminal }
+        if case .inNumber(let phase) = mode, stack.depth == 0 { return phase.isTerminal }
         return false
     }
 
-    /// Feed one byte. Returns false — leaving the automaton unchanged — when
-    /// the byte cannot extend a valid JSON document.
+    /// Feed one byte. Returns false when the byte cannot extend a valid JSON
+    /// document.
     public mutating func consume(_ byte: UInt8) -> Bool {
+        Self.step(byte, mode: &mode, stack: &stack, dialect: dialect)
+    }
+
+    // MARK: - Transition
+
+    /// The one and only JSON transition. `S` is `ExactContainerStack` for a
+    /// live automaton and `WindowedContainerStack` when a mask is being built
+    /// from a state key; both specialisations are compiled from this source, so
+    /// the windowed run can never drift from the exact one.
+    @_specialize(exported: false, kind: full, where S == ExactContainerStack)
+    @_specialize(exported: false, kind: full, where S == WindowedContainerStack)
+    @usableFromInline
+    static func step<S: JSONContainerStackView>(_ byte: UInt8,
+                                                mode: inout JSONMode,
+                                                stack: inout S,
+                                                dialect: Dialect) -> Bool {
         switch mode {
         case .expectValue, .expectValueOrClose:
             if isWhitespace(byte) { return true }
             if byte == UInt8(ascii: "]"), mode == .expectValueOrClose {
-                return closeContainer()
+                return closeContainer(&mode, &stack)
             }
-            return startValue(byte)
+            return startValue(byte, &mode, &stack, dialect)
 
         case .expectKeyOrClose:
             if isWhitespace(byte) { return true }
-            if byte == UInt8(ascii: "}") { return closeContainer() }
-            return startKey(byte)
+            if byte == UInt8(ascii: "}") { return closeContainer(&mode, &stack) }
+            return startKey(byte, &mode, dialect)
 
         case .expectKey:
             if isWhitespace(byte) { return true }
-            return startKey(byte)
+            return startKey(byte, &mode, dialect)
 
         case .expectColon:
             if isWhitespace(byte) { return true }
@@ -171,22 +133,17 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         case .inBareKey:
             if isWhitespace(byte) { mode = .expectColon; return true }
             if byte == UInt8(ascii: ":") { mode = .expectValue; return true }
-            return Self.isBareKeyByte(byte)
+            return isBareKeyByte(byte)
 
-        case .inString(let kind, let utf8):
-            if let pending = utf8 {
-                guard (pending.first ?? 0x80...0xBF).contains(byte) else { return false }
-                let rest = pending.remaining - 1
-                mode = .inString(kind: kind,
-                                 utf8: rest == 0
-                                     ? nil
-                                     : UTF8Pending(remaining: rest, first: nil,
-                                                   value: pending.value << 6 | UInt32(byte & 0x3F)))
+        case .inString(let kind, let remaining, let first):
+            if remaining > 0 {
+                guard first.contains(byte) else { return false }
+                mode = .inString(kind: kind, remaining: remaining - 1, first: .any)
                 return true
             }
             switch byte {
             case UInt8(ascii: "\""):
-                mode = closedStringMode(kind)
+                mode = closedStringMode(kind, &stack)
                 return true
             case UInt8(ascii: "\\"):
                 mode = .stringEscape(kind: kind)
@@ -196,65 +153,73 @@ public struct JSONByteAutomaton: Sendable, Equatable {
             case 0x20...0x7F:
                 return true
             default:
-                guard let pending = Self.utf8Lead(byte) else { return false }
-                mode = .inString(kind: kind, utf8: pending)
+                guard let lead = utf8Lead(byte) else { return false }
+                mode = .inString(kind: kind, remaining: lead.remaining, first: lead.first)
                 return true
             }
 
         case .gemmaOpen(let matched):
-            guard byte == Self.gemmaDelimiter[matched] else { return false }
-            mode = matched == Self.gemmaDelimiter.count - 1
-                ? .inGemmaString(delimiter: 0, utf8: nil, guard: .backward)
+            guard byte == gemmaDelimiterByte(Int(matched)) else { return false }
+            mode = Int(matched) == gemmaDelimiterCount - 1
+                ? .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0,
+                                 guard: .backward)
                 : .gemmaOpen(matched: matched + 1)
             return true
 
-        case .inGemmaString(let delimiter, let utf8, let graphemeGuard):
-            if let pending = utf8 {
-                guard (pending.first ?? 0x80...0xBF).contains(byte) else { return false }
-                let accumulated = pending.value << 6 | UInt32(byte & 0x3F)
-                let rest = pending.remaining - 1
+        case .inGemmaString(let delimiter, let remaining, let first, let value,
+                            let graphemeGuard):
+            if remaining > 0 {
+                guard first.contains(byte) else { return false }
+                let accumulated = value << 6 | UInt32(byte & 0x3F)
+                let rest = remaining - 1
                 if rest == 0 {
                     guard let scalar = Unicode.Scalar(accumulated) else { return false }
-                    if graphemeGuard == .backward, Self.mergesBackward(scalar) { return false }
-                    mode = .inGemmaString(delimiter: 0, utf8: nil,
-                                          guard: Self.mergesForward(scalar) ? .forward : .none)
+                    if graphemeGuard == .backward, mergesBackward(scalar) { return false }
+                    mode = .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0,
+                                          guard: mergesForward(scalar) ? .forward : .none)
                     return true
                 }
-                let next = UTF8Pending(remaining: rest, first: nil, value: accumulated)
                 // Prune sequence prefixes every continuation byte would have to
                 // reject, which would strand the fallback scan mid-codepoint:
                 // after `CC` under a backward guard all 64 completions are
                 // combining marks.
                 guard graphemeGuard != .backward
-                        || Self.rangeHasGraphemeBase(Self.pendingScalarRange(next)) else {
+                        || rangeHasGraphemeBase(pendingScalarRange(remaining: rest,
+                                                                  first: .any,
+                                                                  value: accumulated)) else {
                     return false
                 }
-                mode = .inGemmaString(delimiter: 0, utf8: next, guard: graphemeGuard)
+                mode = .inGemmaString(delimiter: 0, remaining: rest, first: .any,
+                                      value: accumulated, guard: graphemeGuard)
                 return true
             }
             if delimiter > 0 {
-                if byte == Self.gemmaDelimiter[delimiter] {
-                    mode = delimiter == Self.gemmaDelimiter.count - 1
-                        ? endedValueMode()
-                        : .inGemmaString(delimiter: delimiter + 1, utf8: nil, guard: .none)
+                if byte == gemmaDelimiterByte(Int(delimiter)) {
+                    mode = Int(delimiter) == gemmaDelimiterCount - 1
+                        ? endedValueMode(&stack)
+                        : .inGemmaString(delimiter: delimiter + 1, remaining: 0, first: .any,
+                                         value: 0, guard: .none)
                     return true
                 }
-                mode = .inGemmaString(delimiter: 0, utf8: nil, guard: .none)
-                return consume(byte)
+                mode = .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0,
+                                      guard: .none)
+                return step(byte, mode: &mode, stack: &stack, dialect: dialect)
             }
             switch byte {
             case UInt8(ascii: "<"):
                 // A Prepend scalar would swallow this byte in the parser's
                 // grapheme-cluster lexer, hiding the closing delimiter.
                 guard graphemeGuard != .forward else { return false }
-                mode = .inGemmaString(delimiter: 1, utf8: nil, guard: .none)
+                mode = .inGemmaString(delimiter: 1, remaining: 0, first: .any, value: 0,
+                                      guard: .none)
                 return true
             case UInt8(ascii: "\\"):
                 guard graphemeGuard != .forward else { return false }
                 mode = .stringEscape(kind: .gemmaValue)
                 return true
             case 0x09, 0x0A, 0x0D:
-                mode = .inGemmaString(delimiter: 0, utf8: nil, guard: .none)
+                mode = .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0,
+                                      guard: .none)
                 return true
             case 0x00..<0x20:
                 return false
@@ -262,15 +227,20 @@ public struct JSONByteAutomaton: Sendable, Equatable {
                 // ASCII never joins backwards onto an ASCII character, so it
                 // always clears the guard and is always available — which is
                 // what keeps the fallback scan from running out of options.
-                mode = .inGemmaString(delimiter: 0, utf8: nil, guard: .none)
+                mode = .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0,
+                                      guard: .none)
                 return true
             default:
-                guard let pending = Self.utf8Lead(byte) else { return false }
+                guard let lead = utf8Lead(byte) else { return false }
                 guard graphemeGuard != .backward
-                        || Self.rangeHasGraphemeBase(Self.pendingScalarRange(pending)) else {
+                        || rangeHasGraphemeBase(pendingScalarRange(remaining: lead.remaining,
+                                                                  first: lead.first,
+                                                                  value: lead.value)) else {
                     return false
                 }
-                mode = .inGemmaString(delimiter: 0, utf8: pending, guard: graphemeGuard)
+                mode = .inGemmaString(delimiter: 0, remaining: lead.remaining,
+                                      first: lead.first, value: lead.value,
+                                      guard: graphemeGuard)
                 return true
             }
 
@@ -334,32 +304,36 @@ public struct JSONByteAutomaton: Sendable, Equatable {
             return true
 
         case .inNumber(let phase):
-            if let next = numberPhase(phase, byte) {
+            if let next = numberPhase(phase, byte, dialect) {
                 mode = .inNumber(next)
                 return true
             }
             guard phase.isTerminal else { return false }
             // The number ends where a non-number byte lands; close the value
-            // and let the terminator byte act on the new mode.
+            // and let the terminator byte act on the new mode. Nothing the
+            // recursive call can do mutates the stack before it returns false,
+            // so restoring the mode restores the whole state.
             let saved = mode
-            mode = endedValueMode()
-            if consume(byte) { return true }
+            mode = endedValueMode(&stack)
+            if step(byte, mode: &mode, stack: &stack, dialect: dialect) { return true }
             mode = saved
             return false
 
-        case .inLiteral(let remaining):
-            guard byte == remaining.first else { return false }
-            let rest = Array(remaining.dropFirst())
-            mode = rest.isEmpty ? endedValueMode() : .inLiteral(rest)
+        case .inLiteral(let word, let matched):
+            guard byte == word.byte(at: matched) else { return false }
+            let next = matched + 1
+            mode = next == word.count ? endedValueMode(&stack)
+                                      : .inLiteral(word: word, matched: next)
             return true
 
         case .afterValue:
             if isWhitespace(byte) { return true }
-            switch (stack.last, byte) {
+            let top = stack.topContainer()
+            switch (top, byte) {
             case (.object, UInt8(ascii: ",")): mode = .expectKey; return true
-            case (.object, UInt8(ascii: "}")): return closeContainer()
+            case (.object, UInt8(ascii: "}")): return closeContainer(&mode, &stack)
             case (.array, UInt8(ascii: ",")): mode = .expectValue; return true
-            case (.array, UInt8(ascii: "]")): return closeContainer()
+            case (.array, UInt8(ascii: "]")): return closeContainer(&mode, &stack)
             default: return false
             }
 
@@ -375,23 +349,29 @@ public struct JSONByteAutomaton: Sendable, Equatable {
     /// (`format_argument` propagates `escape_keys=False` into nested mappings)
     /// and the parser rejects quoted ones, which is failure cause #1 in the
     /// upstream report.
-    private mutating func startKey(_ byte: UInt8) -> Bool {
+    @inline(__always)
+    @usableFromInline
+    static func startKey(_ byte: UInt8, _ mode: inout JSONMode, _ dialect: Dialect) -> Bool {
         switch dialect {
         case .strict:
             guard byte == UInt8(ascii: "\"") else { return false }
-            mode = .inString(kind: .objectKey, utf8: nil)
+            mode = .inString(kind: .objectKey, remaining: 0, first: .any)
             return true
         case .gemmaToolArguments:
-            guard Self.isBareKeyByte(byte) else { return false }
+            guard isBareKeyByte(byte) else { return false }
             mode = .inBareKey
             return true
         }
     }
 
-    private mutating func startValue(_ byte: UInt8) -> Bool {
+    @usableFromInline
+    static func startValue<S: JSONContainerStackView>(_ byte: UInt8,
+                                                      _ mode: inout JSONMode,
+                                                      _ stack: inout S,
+                                                      _ dialect: Dialect) -> Bool {
         if dialect == .gemmaToolArguments {
             // The tool-call body is always an argument object.
-            guard !stack.isEmpty || byte == UInt8(ascii: "{") else { return false }
+            guard !stack.isEmptyStack() || byte == UInt8(ascii: "{") else { return false }
             if byte == UInt8(ascii: "<") {
                 mode = .gemmaOpen(matched: 1)
                 return true
@@ -403,21 +383,21 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         }
         switch byte {
         case UInt8(ascii: "\""):
-            mode = .inString(kind: .value, utf8: nil)
+            mode = .inString(kind: .value, remaining: 0, first: .any)
         case UInt8(ascii: "{"):
-            guard stack.count < Self.maxDepth else { return false }
-            stack.append(.object)
+            guard stack.canPush() else { return false }
+            stack.push(.object)
             mode = .expectKeyOrClose
         case UInt8(ascii: "["):
-            guard stack.count < Self.maxDepth else { return false }
-            stack.append(.array)
+            guard stack.canPush() else { return false }
+            stack.push(.array)
             mode = .expectValueOrClose
         case UInt8(ascii: "t"):
-            mode = .inLiteral(Array("rue".utf8))
+            mode = .inLiteral(word: .rue, matched: 0)
         case UInt8(ascii: "f"):
-            mode = .inLiteral(Array("alse".utf8))
+            mode = .inLiteral(word: .alse, matched: 0)
         case UInt8(ascii: "n"):
-            mode = .inLiteral(Array("ull".utf8))
+            mode = .inLiteral(word: .ull, matched: 0)
         case UInt8(ascii: "-"):
             mode = .inNumber(.afterMinus)
         case UInt8(ascii: "0"):
@@ -430,33 +410,45 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         return true
     }
 
-    private mutating func closeContainer() -> Bool {
-        stack.removeLast()
-        mode = stack.isEmpty ? .complete : .afterValue
+    @inline(__always)
+    @usableFromInline
+    static func closeContainer<S: JSONContainerStackView>(_ mode: inout JSONMode,
+                                                          _ stack: inout S) -> Bool {
+        stack.pop()
+        mode = stack.isEmptyStack() ? .complete : .afterValue
         return true
     }
 
-    private func endedValueMode() -> Mode {
-        stack.isEmpty ? .complete : .afterValue
+    @inline(__always)
+    @usableFromInline
+    static func endedValueMode<S: JSONContainerStackView>(_ stack: inout S) -> JSONMode {
+        stack.isEmptyStack() ? .complete : .afterValue
     }
 
     /// Back into the string body after an escape. The escape's raw text is
     /// ASCII, so nothing can be swallowed forwards — but its last character is
     /// one the parser's `escapedFragment` compares literally, so a combining
     /// scalar must not fuse onto it.
-    private func openStringMode(_ kind: StringKind) -> Mode {
+    @inline(__always)
+    @usableFromInline
+    static func openStringMode(_ kind: JSONStringKind) -> JSONMode {
         kind == .gemmaValue
-            ? .inGemmaString(delimiter: 0, utf8: nil, guard: .backward)
-            : .inString(kind: kind, utf8: nil)
+            ? .inGemmaString(delimiter: 0, remaining: 0, first: .any, value: 0, guard: .backward)
+            : .inString(kind: kind, remaining: 0, first: .any)
     }
 
-    private func closedStringMode(_ kind: StringKind) -> Mode {
-        kind == .objectKey ? .expectColon : endedValueMode()
+    @inline(__always)
+    @usableFromInline
+    static func closedStringMode<S: JSONContainerStackView>(_ kind: JSONStringKind,
+                                                            _ stack: inout S) -> JSONMode {
+        kind == .objectKey ? .expectColon : endedValueMode(&stack)
     }
 
     /// The bare-key alphabet `GemmaToolCallParser.objectKey()` accepts,
     /// narrowed to ASCII so the trie and the fallback scan stay byte-local.
-    private static func isBareKeyByte(_ byte: UInt8) -> Bool {
+    @inline(__always)
+    @usableFromInline
+    static func isBareKeyByte(_ byte: UInt8) -> Bool {
         switch byte {
         case UInt8(ascii: "A")...UInt8(ascii: "Z"),
              UInt8(ascii: "a")...UInt8(ascii: "z"),
@@ -469,41 +461,27 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         }
     }
 
-    /// True when this scalar grapheme-merges with a following `<`, which would
-    /// hide the closing `<|"|>` from `GemmaToolCallParser`: its lexer scans an
-    /// `[Character]`, so a Grapheme_Cluster_Break=Prepend scalar (U+0600,
-    /// U+0D4E, …) swallows the delimiter's first byte and the string never
-    /// terminates. Asking the stdlib instead of hardcoding the class keeps the
-    /// check exact for whatever Unicode version is linked. The same probe
-    /// covers `\`, because Prepend joins with anything that follows it.
-    private static func mergesForward(_ scalar: Unicode.Scalar) -> Bool {
-        guard !scalar.isASCII else { return false }
-        var probe = String(scalar)
-        probe.append("<")
-        return probe.count == 1
+    @inline(__always)
+    @usableFromInline
+    static func mergesForward(_ scalar: Unicode.Scalar) -> Bool {
+        JSONGraphemeClasses.shared.mergesForward(scalar)
     }
 
-    /// True when this scalar joins onto the preceding character — a combining
-    /// mark, ZWJ, and everything else Unicode lets attach backwards. Any ASCII
-    /// base answers the same question here (the base-sensitive rules are Hangul,
-    /// emoji-ZWJ and regional indicators, none of which an ASCII character
-    /// triggers), so one representative probe covers every position the dialect
-    /// guards.
-    private static func mergesBackward(_ scalar: Unicode.Scalar) -> Bool {
-        guard !scalar.isASCII else { return false }
-        var probe = ">"
-        probe.unicodeScalars.append(scalar)
-        return probe.count == 1
+    @inline(__always)
+    @usableFromInline
+    static func mergesBackward(_ scalar: Unicode.Scalar) -> Bool {
+        JSONGraphemeClasses.shared.mergesBackward(scalar)
     }
 
     /// The exact set of scalars an unfinished UTF-8 sequence can still reach,
     /// honouring the lead byte's restricted first-continuation range.
-    private static func pendingScalarRange(_ pending: UTF8Pending) -> ClosedRange<UInt32> {
-        let range = pending.first ?? 0x80...0xBF
-        let tailBits = UInt32(6 * (pending.remaining - 1))
-        let head = pending.value << 6
-        let lowest = (head | UInt32(range.lowerBound & 0x3F)) << tailBits
-        let highest = ((head | UInt32(range.upperBound & 0x3F)) << tailBits)
+    @usableFromInline
+    static func pendingScalarRange(remaining: UInt8, first: JSONFirstRange,
+                                   value: UInt32) -> ClosedRange<UInt32> {
+        let tailBits = UInt32(6 * (Int(remaining) - 1))
+        let head = value << 6
+        let lowest = (head | UInt32(first.lowerBound & 0x3F)) << tailBits
+        let highest = ((head | UInt32(first.upperBound & 0x3F)) << tailBits)
             | ((1 << tailBits) - 1)
         return lowest...highest
     }
@@ -511,7 +489,8 @@ public struct JSONByteAutomaton: Sendable, Equatable {
     /// True when some scalar in the range does not join backwards. Scanning
     /// stops at the first one, which is the answer for all but the runs of pure
     /// combining marks the check exists to catch.
-    private static func rangeHasGraphemeBase(_ range: ClosedRange<UInt32>) -> Bool {
+    @usableFromInline
+    static func rangeHasGraphemeBase(_ range: ClosedRange<UInt32>) -> Bool {
         for value in range {
             guard let scalar = Unicode.Scalar(value) else { continue }
             if !mergesBackward(scalar) { return true }
@@ -519,11 +498,13 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         return false
     }
 
-    private func numberPhase(_ phase: NumberPhase, _ byte: UInt8) -> NumberPhase? {
+    @usableFromInline
+    static func numberPhase(_ phase: JSONNumberPhase, _ byte: UInt8,
+                            _ dialect: Dialect) -> JSONNumberPhase? {
         let isDigit = (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
         let isExponentMark = byte == UInt8(ascii: "e") || byte == UInt8(ascii: "E")
         let allowsExponent = dialect == .strict
-        let digitCap = dialect == .strict ? Int.max : Self.maximumNumberDigits
+        let bounded = dialect != .strict
         switch phase {
         case .afterMinus:
             guard isDigit else { return nil }
@@ -533,14 +514,24 @@ public struct JSONByteAutomaton: Sendable, Equatable {
             if isExponentMark, allowsExponent { return .afterExpMark }
             return nil
         case .intDigits(let digits):
-            if isDigit { return digits < digitCap ? .intDigits(digits + 1) : nil }
+            if isDigit {
+                if bounded {
+                    return digits < maximumNumberDigits ? .intDigits(digits + 1) : nil
+                }
+                return .intDigits(digits >= 255 ? 255 : digits + 1)
+            }
             if byte == UInt8(ascii: ".") { return .afterDot }
             if isExponentMark, allowsExponent { return .afterExpMark }
             return nil
         case .afterDot:
             return isDigit ? .fracDigits(1) : nil
         case .fracDigits(let digits):
-            if isDigit { return digits < digitCap ? .fracDigits(digits + 1) : nil }
+            if isDigit {
+                if bounded {
+                    return digits < maximumNumberDigits ? .fracDigits(digits + 1) : nil
+                }
+                return .fracDigits(digits >= 255 ? 255 : digits + 1)
+            }
             if isExponentMark, allowsExponent { return .afterExpMark }
             return nil
         case .afterExpMark:
@@ -554,31 +545,44 @@ public struct JSONByteAutomaton: Sendable, Equatable {
         }
     }
 
+    @usableFromInline
+    struct UTF8Lead {
+        @usableFromInline var remaining: UInt8
+        @usableFromInline var first: JSONFirstRange
+        @usableFromInline var value: UInt32
+    }
+
     /// WHATWG UTF-8 lead-byte table: continuation count owed plus the
     /// restricted range for the first continuation where the lead demands one
     /// (rejects overlongs, surrogates and codepoints past U+10FFFF). `value`
     /// seeds the scalar accumulator with the lead's payload bits. Returns nil
     /// for bytes that cannot start a sequence (bare continuations, C0/C1,
     /// F5...FF).
-    private static func utf8Lead(_ byte: UInt8) -> UTF8Pending? {
+    @inline(__always)
+    @usableFromInline
+    static func utf8Lead(_ byte: UInt8) -> UTF8Lead? {
         switch byte {
-        case 0xC2...0xDF: return UTF8Pending(remaining: 1, first: nil, value: UInt32(byte & 0x1F))
-        case 0xE0:        return UTF8Pending(remaining: 2, first: 0xA0...0xBF, value: UInt32(byte & 0x0F))
-        case 0xE1...0xEC: return UTF8Pending(remaining: 2, first: nil, value: UInt32(byte & 0x0F))
-        case 0xED:        return UTF8Pending(remaining: 2, first: 0x80...0x9F, value: UInt32(byte & 0x0F))
-        case 0xEE...0xEF: return UTF8Pending(remaining: 2, first: nil, value: UInt32(byte & 0x0F))
-        case 0xF0:        return UTF8Pending(remaining: 3, first: 0x90...0xBF, value: UInt32(byte & 0x07))
-        case 0xF1...0xF3: return UTF8Pending(remaining: 3, first: nil, value: UInt32(byte & 0x07))
-        case 0xF4:        return UTF8Pending(remaining: 3, first: 0x80...0x8F, value: UInt32(byte & 0x07))
+        case 0xC2...0xDF: return UTF8Lead(remaining: 1, first: .any, value: UInt32(byte & 0x1F))
+        case 0xE0:        return UTF8Lead(remaining: 2, first: .a0BF, value: UInt32(byte & 0x0F))
+        case 0xE1...0xEC: return UTF8Lead(remaining: 2, first: .any, value: UInt32(byte & 0x0F))
+        case 0xED:        return UTF8Lead(remaining: 2, first: .x809F, value: UInt32(byte & 0x0F))
+        case 0xEE...0xEF: return UTF8Lead(remaining: 2, first: .any, value: UInt32(byte & 0x0F))
+        case 0xF0:        return UTF8Lead(remaining: 3, first: .x90BF, value: UInt32(byte & 0x07))
+        case 0xF1...0xF3: return UTF8Lead(remaining: 3, first: .any, value: UInt32(byte & 0x07))
+        case 0xF4:        return UTF8Lead(remaining: 3, first: .x808F, value: UInt32(byte & 0x07))
         default:          return nil
         }
     }
 
-    private func isWhitespace(_ byte: UInt8) -> Bool {
+    @inline(__always)
+    @usableFromInline
+    static func isWhitespace(_ byte: UInt8) -> Bool {
         byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
-    private func hexValue(_ byte: UInt8) -> UInt8? {
+    @inline(__always)
+    @usableFromInline
+    static func hexValue(_ byte: UInt8) -> UInt8? {
         switch byte {
         case UInt8(ascii: "0")...UInt8(ascii: "9"): return byte - UInt8(ascii: "0")
         case UInt8(ascii: "a")...UInt8(ascii: "f"): return byte - UInt8(ascii: "a") + 10
@@ -602,7 +606,12 @@ public final class JSONTokenFilter: TokenGrammarFilter {
 
     private let table: TokenByteTable
     private let stopIDs: Set<Int32>
+    /// The same ids, ascending. A generation has at most a handful of stop
+    /// tokens, and `tryAccept` asks about them once per sampled token: a linear
+    /// scan over three `Int32`s beats hashing into a `Set` every time.
+    private let stopIDList: [Int32]
     private var automaton = JSONByteAutomaton()
+    private let masks: GrammarMaskProvider
 
     public convenience init(tokenizer: GFTokenizer, extraStopIDs: Set<Int32> = []) {
         let underlying = tokenizer.tokenizer
@@ -612,15 +621,23 @@ public final class JSONTokenFilter: TokenGrammarFilter {
                          tokenizer.toolCallStartID, tokenizer.toolCallEndID,
                          tokenizer.toolResponseID, tokenizer.toolResponseEndID,
                          tokenizer.channelStartID, tokenizer.channelEndID],
-            stopIDs: tokenizer.stopTokenIDs.union(extraStopIDs))
+            stopIDs: tokenizer.stopTokenIDs.union(extraStopIDs),
+            vocabularyOwner: GrammarVocabulary.owner(of: tokenizer))
     }
 
     public init(pieceLookup: @escaping PieceLookup,
                 blockedIDs: Set<Int32>,
-                stopIDs: Set<Int32>) {
-        self.table = TokenByteTable(pieceLookup: pieceLookup,
-                                    blockedIDs: blockedIDs.union(stopIDs))
+                stopIDs: Set<Int32>,
+                vocabularyOwner: AnyObject? = nil) {
+        let blocked = blockedIDs.union(stopIDs)
+        self.table = TokenByteTable(pieceLookup: pieceLookup, blockedIDs: blocked)
         self.stopIDs = stopIDs
+        self.stopIDList = stopIDs.sorted()
+        self.masks = GrammarMaskProvider(pieceLookup: pieceLookup,
+                                         owner: vocabularyOwner,
+                                         dialect: .strict,
+                                         blockedIDs: blocked,
+                                         allowedMarkerIDs: [])
     }
 
     public var isComplete: Bool { automaton.isComplete }
@@ -644,19 +661,46 @@ public final class JSONTokenFilter: TokenGrammarFilter {
     /// EOS would leave valid JSON; content tokens pass when every byte
     /// advances the automaton (committed on success).
     public func tryAccept(_ id: Int32) -> Bool {
-        if stopIDs.contains(id) {
+        if stopIDList.contains(id) {
             guard automaton.canStop else { return false }
-            lastAcceptedBytes = []
+            lastAcceptedBytes.removeAll(keepingCapacity: true)
             return true
         }
-        guard let bytes = table.bytes(for: id), !bytes.isEmpty else { return false }
         var candidate = automaton
-        for byte in bytes {
-            guard candidate.consume(byte) else { return false }
+        let accepted = table.withBytes(of: id) { bytes -> Bool in
+            guard !bytes.isEmpty else { return false }
+            for byte in bytes {
+                guard candidate.consume(byte) else { return false }
+            }
+            return true
         }
+        guard accepted else { return false }
         automaton = candidate
-        lastAcceptedBytes = bytes
+        lastAcceptedBytes = table.array(for: id)
         return true
+    }
+
+    /// Which tokens the grammar admits right now, as a bitmask, for the
+    /// probability-ordered fallback. nil when the state cannot be reduced to a
+    /// cacheable key (a token boundary landing mid-`\uXXXX` past its second
+    /// digit) — the caller then falls back to per-token simulation.
+    public func admissibleMask(vocab: Int) -> GrammarAdmissible? {
+        guard let words = masks.acceptWords(for: automaton, vocab: vocab) else { return nil }
+        let extra = automaton.canStop ? stopIDs.filter { $0 >= 0 && Int($0) < vocab }.sorted()
+                                      : []
+        return GrammarAdmissible(words: words.accept,
+                                 residue: words.residue,
+                                 extra: extra,
+                                 verify: { [self] id in
+                                     var candidate = automaton
+                                     return table.withBytes(of: id) { bytes in
+                                         guard !bytes.isEmpty else { return false }
+                                         for byte in bytes {
+                                             guard candidate.consume(byte) else { return false }
+                                         }
+                                         return true
+                                     }
+                                 })
     }
 }
 
