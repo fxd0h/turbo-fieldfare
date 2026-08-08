@@ -327,7 +327,9 @@ public func runRawCompletion(producer: any LogitProducer,
 private func sampleOnce(scratch: RawCompletionScratch, context: MetalContext,
                         history: [Int32], config: GenerationConfig, position: Int,
                         grammar: (any TokenGrammarFilter)?) throws -> Int32? {
-    let cb = context.queue.makeCommandBuffer()!
+    guard let cb = context.queue.makeCommandBuffer() else {
+        throw ModelError.residentBufferWrapFailed
+    }
     scratch.sampler.sample(commandBuffer: cb, logits: scratch.logits, probs: scratch.probs,
                            history: history, config: config, position: position,
                            outToken: scratch.outToken)

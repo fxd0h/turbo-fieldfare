@@ -253,6 +253,10 @@ actor RealInferenceSession {
     }
 
     func unload() {
+        // INV-3: releasing the runner cascades into `munmap` of the weights and
+        // `free()` of the 2 MiB expert slots. Those pages are GPU-visible, so
+        // the queue must be idle before any of it is handed back.
+        runner?.drainGPU()
         runner = nil
         scratch = nil
         tokenizer = nil

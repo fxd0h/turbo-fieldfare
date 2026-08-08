@@ -376,7 +376,40 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.effectiveScaleBuffers = perLayer
     }
 
+    /// Command buffers that had to be waited for while unwinding out of the
+    /// pipeline. Zero in normal operation; any other value means an error path
+    /// abandoned GPU work in flight and is the earliest available warning that
+    /// the driver channel is at risk.
+    public private(set) var orphanedCommandBuffersDrained: UInt64 = 0
+
+    /// Times `drainGPU` gave up waiting for the queue to go idle. Non-zero
+    /// means the queue is wedged and the process must stop submitting work.
+    public private(set) var gpuDrainTimeouts: UInt64 = 0
+
+    /// Wait until the GPU has finished everything this runner committed.
+    ///
+    /// This is a teardown barrier, not a health check: it does not throw.
+    /// Returns `false` if the timeout expired, which means the queue is
+    /// wedged. Correctness rests on the queue being unique and in-order (see
+    /// `MetalContext`), so an empty command buffer committed last completes
+    /// only after everything before it.
+    ///
+    /// INV-3: `reset`, `prepareForContinuation` and client-side `unload` must
+    /// call this before touching pages mapped to the GPU (`madvise`) or
+    /// releasing references (`munmap` / `free`).
+    @discardableResult
+    public func drainGPU(timeout: DispatchTimeInterval = .seconds(5)) -> Bool {
+        let drained = drainCommandQueue(ctx.queue, timeout: timeout)
+        if !drained { gpuDrainTimeouts &+= 1 }
+        return drained
+    }
+
     public func reset() {
+        // INV-3: `kv.reset()` hands the KV pages back to the kernel with
+        // MADV_DONTNEED. Those pages are mapped into GPU-visible buffers, so
+        // the queue has to be idle first. Once per generation, on an already
+        // idle queue, so the empty barrier costs tens of microseconds.
+        drainGPU()
         kv?.reset()
         resetTransientState()
     }
@@ -386,6 +419,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     }
 
     public func prepareForContinuation(expectedPosition: Int) throws {
+        // INV-3: a continuation follows an aborted or completed generation;
+        // make sure nothing from it is still in flight before reusing state.
+        drainGPU()
         guard let kv else {
             throw PrefillError.prefillCursorMismatch(
                 "continuation requires an initialized KV cache")
@@ -1018,6 +1054,22 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         let argumentBuffer: PrefillStreamedTileArgumentBuffer
                     }
                     var pendingTiles: [PendingPrefillTile] = []
+                    // INV-1 (drain-before-unwind). Metal does not cancel: if we
+                    // leave this scope by `throw`, the tiles already committed
+                    // still have to be waited for. `drainOldestPendingTile` is
+                    // allowed to throw (a faulted tile must surface), and this
+                    // guarantees the remaining tiles are drained anyway.
+                    // Happy path: the loop below empties `pendingTiles`, so the
+                    // `while` never runs.
+                    defer {
+                        while !pendingTiles.isEmpty {
+                            let pending = pendingTiles.removeFirst()
+                            withExtendedLifetime((pending.fetch, pending.argumentBuffer)) {
+                                waitUntilCompleted(pending.commandBuffer)
+                            }
+                            orphanedCommandBuffersDrained &+= 1
+                        }
+                    }
                     var tileLifetime = PrefillStreamedTileSlotLifetime()
                     func drainOldestPendingTile() throws {
                         guard !pendingTiles.isEmpty else { return }
@@ -1263,6 +1315,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         }
         var pendingRoutedCommand: PendingRoutedCommand?
 
+        // INV-1 (drain-before-unwind): Metal has no cancellation, so every
+        // command buffer committed below must be waited for before this
+        // function unwinds. On the happy path the routed pipeline is drained
+        // by `finishPendingRoutedCommand`, so this list is empty on exit and
+        // the `defer` costs a `removeAll` over zero elements — no wait is
+        // added to the happy path.
+        var inFlight = InFlightCommandBuffers()
+        defer {
+            inFlight.drainAll()
+            if inFlight.orphanedDrainCount > 0 {
+                orphanedCommandBuffersDrained &+= UInt64(inFlight.orphanedDrainCount)
+            }
+        }
+
         func finishPendingRoutedCommand(_ pending: PendingRoutedCommand,
                                         waitIfNeeded: Bool) throws {
             if waitIfNeeded {
@@ -1274,14 +1340,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 }
                 waitUntilCompleted(pending.cb)
             }
-            if let sharedCB = pending.sharedCB {
-                try checkCommandBufferError(sharedCB.error)
-            }
-            if let phase1HitCB = pending.phase1HitCB {
-                try checkCommandBufferError(phase1HitCB.error)
-            }
-            try checkCommandBufferError(pending.cb.error)
+            // This group is accounted for: either waited just above, or
+            // completed ahead of a later buffer on this in-order queue that the
+            // caller has already waited on.
+            inFlight.untrackAll()
             totalCb2Nanos &+= pending.encodeAndCommitNanos
+            // INV-5: inspect every buffer of the group before propagating.
+            // Throwing on the first one used to skip the other two, leaving a
+            // faulted command buffer uninspected.
+            if let error = firstCommandBufferError([pending.sharedCB?.error,
+                                                    pending.phase1HitCB?.error,
+                                                    pending.cb.error]) {
+                throw error
+            }
         }
 
         func writeActiveSlots(_ slots: [UInt32], into buffer: MTLBuffer) {
@@ -1459,7 +1530,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     numExperts: UInt32(cfg.numExperts), d: D, topK: UInt32(cfg.topKExperts))
             }
 
-            let cb = ctx.queue.makeCommandBuffer()!
+            guard let cb = ctx.queue.makeCommandBuffer() else {
+                throw ModelError.residentBufferWrapFailed
+            }
             gInputNorm(cb)
             gQKV(cb)
             gQKVEpilogue(cb)
@@ -1555,7 +1628,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     topK: topK)
                 if let argBuf = phase1HitSplitArgBuf, plan.hits > 0, !plan.misses.isEmpty {
                     writeActiveSlots(phase1HitSlots, into: moeHitActiveSlots)
-                    let cb = ctx.queue.makeCommandBuffer()!
+                    guard let cb = ctx.queue.makeCommandBuffer() else {
+                        throw ModelError.residentBufferWrapFailed
+                    }
                     encodeRoutedPhase1Subset(
                         cb,
                         argBuf: argBuf,
@@ -1571,16 +1646,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             // experts. Commit it without waiting so its GPU work overlaps the
             // routed-expert pread. The routed CB follows it on the same queue,
             // so the combine sees h1Buf.
-            let gSharedFFN: (MTLCommandBuffer) -> Void = { [self] cb in
-                try! shared.encode(commandBuffer: cb,
-                                   x: denseX,
-                                   gate: sharedProj.gate,
-                                   up: sharedProj.up,
-                                   down: sharedProj.down,
-                                   y: h1Buf,
-                                   scratchGate: denseScratchGate,
-                                   scratchUp: denseScratchUp,
-                                   scratchAct: denseScratchAct)
+            let gSharedFFN: (MTLCommandBuffer) throws -> Void = { [self] cb in
+                try shared.encode(commandBuffer: cb,
+                                  x: denseX,
+                                  gate: sharedProj.gate,
+                                  up: sharedProj.up,
+                                  down: sharedProj.down,
+                                  y: h1Buf,
+                                  scratchGate: denseScratchGate,
+                                  scratchUp: denseScratchUp,
+                                  scratchAct: denseScratchAct)
             }
             let gSharedNorm: (MTLCommandBuffer) -> Void = { [self] cb in
                 rms.encodeBF16W(commandBuffer: cb, x: h1Buf,
@@ -1588,12 +1663,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                 weightOffset: Int(sharedProj.postF1.offset),
                                 out: h1Buf, d: D, eps: eps)
             }
-            let sharedCB = ctx.queue.makeCommandBuffer()!
-            gSharedFFN(sharedCB)
+            guard let sharedCB = ctx.queue.makeCommandBuffer() else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            try gSharedFFN(sharedCB)
             gSharedNorm(sharedCB)
             sharedCB.commit()
+            inFlight.track(.init(sharedCB))
             if let cb = phase1HitCB {
                 cb.commit()
+                inFlight.track(.init(cb))
             }
             if rdadviseEnabled && rdadvisePolicyMode != .off {
                 let requestedMisses = plannedFetch?.misses.count ?? experts.count
@@ -1649,7 +1728,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                  eps: eps,
                                  layerScalar: layerScalar)
             }
-            let routedCB = ctx.queue.makeCommandBuffer()!
+            guard let routedCB = ctx.queue.makeCommandBuffer() else {
+                throw ModelError.residentBufferWrapFailed
+            }
             let splitArgBuf = phase1HitCB != nil && !phase1MissSlots.isEmpty
                 ? phase1HitSplitArgBuf
                 : nil
@@ -1683,8 +1764,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                    topK: topK)
             gTail(routedCB)
             routedCB.commit()
-            precondition(pendingRoutedCommand == nil,
-                         "routed command-buffer pipeline drained before queuing the next layer")
+            inFlight.track(.init(routedCB))
+            // INV-4: never trap with work in flight. A `precondition` here
+            // would abort the process with three committed command buffers
+            // unwaited — the worst possible teardown.
+            if pendingRoutedCommand != nil {
+                throw ModelError.indexCorrupt(
+                    detail: "routed command-buffer pipeline not drained before queuing the next layer")
+            }
             pendingRoutedCommand = PendingRoutedCommand(
                 cb: routedCB,
                 sharedCB: sharedCB,
@@ -1745,7 +1832,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     }
 
     private func runSync(_ body: (MTLCommandBuffer) -> Void) throws {
-        let cb = ctx.queue.makeCommandBuffer()!
+        guard let cb = ctx.queue.makeCommandBuffer() else {
+            throw ModelError.residentBufferWrapFailed
+        }
         body(cb)
         cb.commit()
         try waitForCompletion(cb)

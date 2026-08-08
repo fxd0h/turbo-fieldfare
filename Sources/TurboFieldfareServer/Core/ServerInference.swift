@@ -504,7 +504,17 @@ public actor ServerModelSession: ServerInferenceBackend {
         defer {
             if !completed {
                 promptCache.invalidate()
+                let orphansBefore = runner.orphanedCommandBuffersDrained
+                let timeoutsBefore = runner.gpuDrainTimeouts
+                // `reset()` is the GPU barrier (INV-3). Report anything the
+                // abort path had to drain: in normal operation both deltas are
+                // zero, and any other value is the early warning that GPU work
+                // was abandoned in flight.
                 runner.reset()
+                ServerLog.gpuDrain(
+                    orphanedCommandBuffers: runner.orphanedCommandBuffersDrained,
+                    newOrphans: runner.orphanedCommandBuffersDrained - orphansBefore,
+                    drainTimedOut: runner.gpuDrainTimeouts > timeoutsBefore)
             }
         }
         let needsToolTemplate = usesToolTemplate(request)

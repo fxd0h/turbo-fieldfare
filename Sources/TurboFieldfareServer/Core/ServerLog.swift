@@ -37,6 +37,21 @@ enum ServerLog {
             + "error=\(String(reflecting: error))")
     }
 
+    /// Emitted after an aborted generation drains the GPU. Silent when the
+    /// abort path left nothing behind, which is the expected case.
+    static func gpuDrain(orphanedCommandBuffers: UInt64,
+                         newOrphans: UInt64,
+                         drainTimedOut: Bool) {
+        guard newOrphans > 0 || drainTimedOut else { return }
+        if drainTimedOut {
+            write("gpu_drain_timeout orphaned_command_buffers=\(orphanedCommandBuffers) "
+                + "new=\(newOrphans) — GPU queue is wedged, stop submitting work")
+        } else {
+            write("gpu_drain orphaned_command_buffers=\(orphanedCommandBuffers) "
+                + "new=\(newOrphans)")
+        }
+    }
+
     private static func format(_ duration: Duration) -> String {
         let seconds = Double(duration.components.seconds)
             + Double(duration.components.attoseconds) / 1e18

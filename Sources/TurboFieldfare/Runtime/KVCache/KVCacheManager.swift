@@ -213,6 +213,12 @@ public final class KVCacheManager {
     /// No buffer zeroing — the attention kernels read only `[0, validTokenCount]`,
     /// and `validTokenCount` is now 0. `MADV_DONTNEED` on the page-aligned span
     /// releases resident memory between turns; pages fault back in on next write.
+    ///
+    /// CALLER CONTRACT (INV-3): that argument is about *contents*, not about
+    /// *page residency*. `MADV_DONTNEED` hands the physical pages of a
+    /// GPU-mapped buffer back to the kernel, so the caller must have drained
+    /// the command queue first. `RealForwardRunner.reset()` does exactly that
+    /// via `drainGPU()`. Do not call this from a path that skips the barrier.
     public func reset() {
         position = 0
         let pageSize = Int(getpagesize())

@@ -28,8 +28,30 @@ public struct MoEExpertOffsets {
     }
 }
 
+/// Round-robin index over a fixed-depth ring. Extracted so the wrap-around
+/// invariant is testable without Metal.
+struct RingCursor {
+    let depth: Int
+    private var index = 0
+
+    init(depth: Int) {
+        precondition(depth > 0, "ring depth must be positive")
+        self.depth = depth
+    }
+
+    /// Current index, then advance.
+    mutating func next() -> Int {
+        defer { index = (index + 1) % depth }
+        return index
+    }
+}
+
 final class MoE {
     static let maxStreamedExperts = 8
+
+    /// The routed pipeline keeps at most one command-buffer group in flight
+    /// (`pendingRoutedCommand`), so depth 4 leaves three layers of margin.
+    static let routedArgRingDepth = 4
 
     private static let realDecodeD: UInt32 = 2816
     private static let realDecodeF: UInt32 = 704
@@ -60,7 +82,14 @@ final class MoE {
     private let phase2ReduceK8PSO: MTLComputePipelineState
     private let phase2ReduceK8SpecializedPSO: MTLComputePipelineState
     private let routedArgEncoder: MTLArgumentEncoder
-    private let reusableRoutedArgBuffer: MTLBuffer
+    /// INV-2 (no rewrite-under-GPU). A single reused argument buffer is only
+    /// correct while the previous layer's routed command buffer is guaranteed
+    /// complete. Rewriting it from the CPU under a command buffer still in
+    /// flight hands the GPU raw addresses of slots that were never declared
+    /// resident for it. A small ring keeps every in-flight descriptor coherent
+    /// without reintroducing a per-token allocation.
+    private let routedArgBufferRing: [MTLBuffer]
+    private var routedArgRingCursor = RingCursor(depth: MoE.routedArgRingDepth)
 
     init(context: MetalContext) throws {
         let routerName = "router_gemv_gemma4_r4"
@@ -98,12 +127,18 @@ final class MoE {
         }
         self.routerLogits = logits
         self.routedArgEncoder = phase1Function.makeArgumentEncoder(bufferIndex: 0)
-        guard let reusable = context.device.makeBuffer(
-            length: routedArgEncoder.encodedLength,
-            options: .storageModeShared) else {
-            throw MetalError.noDevice
+        var ring: [MTLBuffer] = []
+        ring.reserveCapacity(Self.routedArgRingDepth)
+        for slot in 0..<Self.routedArgRingDepth {
+            guard let buffer = context.device.makeBuffer(
+                length: routedArgEncoder.encodedLength,
+                options: .storageModeShared) else {
+                throw MetalError.noDevice
+            }
+            buffer.label = "moe.routedArg.\(slot)"
+            ring.append(buffer)
         }
-        self.reusableRoutedArgBuffer = reusable
+        self.routedArgBufferRing = ring
     }
 
     func encodeRouterGemma4(commandBuffer: MTLCommandBuffer,
@@ -173,8 +208,9 @@ final class MoE {
     func makeReusedRoutedArgumentBuffer(routedBlobs: [MTLBuffer],
                                                topK: UInt32) -> MTLBuffer {
         validate(routedBlobs: routedBlobs, topK: topK)
-        encodeRoutedArgumentBuffer(reusableRoutedArgBuffer, routedBlobs: routedBlobs)
-        return reusableRoutedArgBuffer
+        let buffer = routedArgBufferRing[routedArgRingCursor.next()]
+        encodeRoutedArgumentBuffer(buffer, routedBlobs: routedBlobs)
+        return buffer
     }
 
     func encodeRoutedPersistentPhase1U16Load(
